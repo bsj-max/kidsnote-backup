@@ -2615,19 +2615,7 @@ class NotionMirror:
             except (ValueError, TypeError):
                 pass
 
-        payload = {
-            "parent": {"database_id": self.database_id},
-            "properties": properties,
-            "children": children,
-        }
-        r = self.session.post(
-            f"{NOTION_API}/pages",
-            headers=self._headers(),
-            json=payload,
-            timeout=self.timeout,
-        )
-        r.raise_for_status()
-        page = r.json()
+        page = self._create_page(properties, children)
         return {
             "page_id": page.get("id", ""),
             "page_url": page.get("url", ""),
@@ -2640,6 +2628,44 @@ class NotionMirror:
             "files_uploaded": len(file_upload_ids),
             "files_failed": files_failed,
         }
+
+    def _create_page(
+        self, properties: dict[str, Any], blocks: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Create a DB page. Notion takes at most 100 blocks per request, so
+        longer pages (e.g. an album with 100 photos plus headings) get the
+        first 100 on create and the rest appended in chunks.
+
+        If an append fails, the page is archived and the error re-raised.
+        Dedup goes by Report ID, so a half-filled page left in the DB would
+        count as done and its missing photos would never be retried.
+        """
+        cap = 100
+        r = self.session.post(
+            f"{NOTION_API}/pages",
+            headers=self._headers(),
+            json={
+                "parent": {"database_id": self.database_id},
+                "properties": properties,
+                "children": blocks[:cap],
+            },
+            timeout=self.timeout,
+        )
+        r.raise_for_status()
+        page = r.json()
+        try:
+            for i in range(cap, len(blocks), cap):
+                r2 = self.session.patch(
+                    f"{NOTION_API}/blocks/{page['id']}/children",
+                    headers=self._headers(),
+                    json={"children": blocks[i:i + cap]},
+                    timeout=self.timeout,
+                )
+                r2.raise_for_status()
+        except Exception:
+            self._archive_page(page["id"])
+            raise
+        return page
 
     # ----------------------------------------------------------- notice / album publish
 
@@ -2820,19 +2846,7 @@ class NotionMirror:
                 properties[self._prop_date] = {"date": {"start": d}}
             except (ValueError, TypeError):
                 pass
-        payload = {
-            "parent": {"database_id": self.database_id},
-            "properties": properties,
-            "children": blocks,
-        }
-        r = self.session.post(
-            f"{NOTION_API}/pages",
-            headers=self._headers(),
-            json=payload,
-            timeout=self.timeout,
-        )
-        r.raise_for_status()
-        page = r.json()
+        page = self._create_page(properties, blocks)
         return {
             "page_id": page.get("id", ""),
             "title": title,
