@@ -107,7 +107,7 @@ on:
   # stopped at date X"). At 6h interval, each cycle has time to drain
   # before the next one fires.
   schedule:
-    - cron: "15 */6 * * *"
+    - cron: "23 */6 * * *"
 
 permissions:
   contents: read
