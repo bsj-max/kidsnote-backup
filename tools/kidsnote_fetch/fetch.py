@@ -30,7 +30,7 @@ import os
 import re
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -254,7 +254,7 @@ def _list_menus(
 
 
 def _list_paginated(
-    sess: requests.Session, url: str, page_size: int = 100, max_pages: int = 30
+    sess: requests.Session, url: str, page_size: int = 1000, max_pages: int = 30
 ) -> list[dict[str, Any]]:
     """Walk a cursor-paginated DRF endpoint until exhausted.
 
@@ -262,6 +262,10 @@ def _list_paginated(
     - Cursor cycles (kidsnote occasionally returns a cursor that loops back to
       data it already gave us → infinite pagination with duplicate results).
     - Buggy ``next`` tokens that never become None.
+
+    page_size is 1000 because kidsnote ignores the cursor for notices and
+    albums: page 2 repeats page 1, so with 100 per page everything older than
+    the newest 100 was silently never backed up (seen 2026-12-30).
 
     Stops when (a) ``next`` is None, (b) we've already seen the cursor, or
     (c) we hit ``max_pages``. Duplicate ids inside results are also
@@ -322,6 +326,30 @@ def _list_notices(
     return _list_paginated(
         sess, f"{KIDSNOTE_BASE}/api/v1/centers/{center_id}/notices/"
     )
+
+
+def _notices_while_enrolled(
+    notices: list[dict[str, Any]], reports: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Keep the notices from the time this child attended the center.
+
+    The center's list goes back years before the child joined. The span is
+    the first to last report, plus 31 days each side. While reports are recent
+    (last one under 120 days ago) there is no upper limit, so notices posted
+    during a long vacation are kept.
+    """
+    def day(item: dict[str, Any]) -> str:
+        return str(item.get("created") or item.get("date_written") or "")[:10]
+
+    days = sorted(d for d in map(day, reports) if d)
+    if not days:
+        return notices
+    first = (datetime.fromisoformat(days[0]) - timedelta(days=31)).date().isoformat()
+    last_dt = datetime.fromisoformat(days[-1])
+    last = "9999"
+    if datetime.now() - last_dt > timedelta(days=120):
+        last = (last_dt + timedelta(days=31)).date().isoformat()
+    return [n for n in notices if not day(n) or first <= day(n) <= last]
 
 
 def _list_albums(
@@ -1017,6 +1045,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     reports = _list_reports(sess, int(target["id"]))
+    all_reports = reports  # before --limit / sampling: gives the enrolment period
     if args.monthly_sample:
         # One report per (YYYY-MM). Reports are newest-first so the first
         # seen per month is the latest of that month.
@@ -1197,7 +1226,8 @@ def main(argv: list[str] | None = None) -> int:
     albums: list[dict[str, Any]] = []
     if mirror is not None and not args.no_notices and center_id:
         try:
-            notices = _list_notices(sess, int(center_id))
+            notices = _notices_while_enrolled(
+                _list_notices(sess, int(center_id)), all_reports)
             if args.limit:
                 notices = notices[: args.limit]
             _LOGGER.info("fetched %d notices for center id=%s", len(notices), center_id)
